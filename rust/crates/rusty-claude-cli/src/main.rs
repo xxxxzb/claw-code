@@ -3587,15 +3587,18 @@ fn run_repl(
 
     let mut terminal = ratatui::init();
 
-    // SIGINT -> abort current turn (double Ctrl+C still kills process)
+    // SIGINT -> abort current turn
     let abort_signal = Arc::new(runtime::HookAbortSignal::new());
     let ctrlc_abort = abort_signal.clone();
-    tokio::spawn(async move {
-        loop {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                ctrlc_abort.abort();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime for ctrlc");
+        rt.block_on(async {
+            loop {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    ctrlc_abort.abort();
+                }
             }
-        }
+        });
     });
 
     loop {
