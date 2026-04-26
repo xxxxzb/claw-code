@@ -3585,46 +3585,45 @@ fn run_repl(
     app.status_model = cli.model.clone();
     app.status_mode = permission_mode.as_str().to_string();
 
-    let (action_tx, action_rx) = mpsc::channel::<tui::TuiAction>();
-    let (msg_tx, msg_rx) = mpsc::channel::<tui::TuiMessage>();
+    let mut terminal = ratatui::init();
 
-    // Spawn a thread purely for spinning timer updates
-    let spinner_tx = msg_tx.clone();
-    let spinner_running = Arc::new(AtomicBool::new(true));
-    let spinner_flag = spinner_running.clone();
-    std::thread::spawn(move || {
-        while spinner_flag.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(80));
-            let _ = spinner_tx.send(tui::TuiMessage::Thinking);
-        }
-    });
-
-    let result = tui::run_tui(&mut app, action_tx, msg_rx);
-
-    spinner_running.store(false, Ordering::Relaxed);
-    ratatui::restore();
-
-    // Process remaining actions (run synchronously on main thread)
-    for action in action_rx.try_iter() {
-        match action {
-            tui::TuiAction::Submit(input) => {
+    loop {
+        // Run TUI until user presses Enter
+        match tui::run_tui_turn(&mut terminal, &mut app) {
+            Ok(tui::TuiAction::Submit(input)) => {
                 let trimmed = input.trim().to_string();
-                if trimmed.is_empty() || matches!(trimmed.as_str(), "/exit" | "/quit") {
-                    continue;
-                }
+                if trimmed.is_empty() { continue; }
+                if matches!(trimmed.as_str(), "/exit" | "/quit") { break; }
+
                 match SlashCommand::parse(&trimmed) {
-                    Ok(Some(cmd)) => { let _ = cli.handle_repl_command(cmd); }
-                    Ok(None) => { let _ = cli.run_turn(&trimmed); }
-                    Err(_) => {}
+                    Ok(Some(cmd)) => { cli.handle_repl_command(cmd)?; }
+                    Ok(None) => {
+                        // Show spinner, run turn, show result
+                        app.thinking = true;
+                        terminal.draw(|f| tui::render(f, &app))?;
+
+                        match cli.run_turn(&trimmed) {
+                            Ok(()) => {
+                                app.thinking = false;
+                                app.push_message(tui::TuiMessage::Done);
+                            }
+                            Err(e) => {
+                                app.thinking = false;
+                                app.push_message(tui::TuiMessage::Error(e.to_string()));
+                            }
+                        }
+                    }
+                    Err(e) => { app.push_message(tui::TuiMessage::Error(format!("{e}"))); }
                 }
             }
-            tui::TuiAction::Exit => break,
-            _ => {}
+            Ok(tui::TuiAction::Exit) => break,
+            Err(e) => { eprintln!("TUI error: {e}"); break; }
+            _ => {} // Permission handled by TUI internally
         }
     }
 
-    let _ = cli.persist_session();
-    result?;
+    ratatui::restore();
+    cli.persist_session()?;
     Ok(())
 }
 
