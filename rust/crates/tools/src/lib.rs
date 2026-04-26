@@ -2864,7 +2864,7 @@ fn build_search_url(query: &str) -> Result<reqwest::Url, String> {
         return Ok(url);
     }
 
-    let mut url = reqwest::Url::parse("https://html.duckduckgo.com/html/")
+    let mut url = reqwest::Url::parse("https://www.bing.com/search")
         .map_err(|error| error.to_string())?;
     url.query_pairs_mut().append_pair("q", query);
     Ok(url)
