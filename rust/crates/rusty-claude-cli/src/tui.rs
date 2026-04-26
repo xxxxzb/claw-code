@@ -87,6 +87,7 @@ pub fn show_permission_dialog(
 pub struct TuiApp {
     pub messages: VecDeque<TuiMessage>,
     pub input: String,
+    /// Byte-position cursor. For display, use `cursor_char_pos()`.
     pub cursor: usize,
     pub popup: Popup,
     pub status_model: String,
@@ -110,6 +111,24 @@ impl TuiApp {
     pub fn push_message(&mut self, msg: TuiMessage) {
         if self.messages.len() >= MAX_MESSAGES { self.messages.pop_front(); }
         self.messages.push_back(msg);
+    }
+    /// Convert byte cursor to char position for display.
+    fn cursor_char_pos(&self) -> usize {
+        self.input[..self.cursor.min(self.input.len())].chars().count()
+    }
+    /// Byte position of the char before the cursor (for Backspace).
+    fn cursor_prev_byte(&self) -> usize {
+        if self.cursor == 0 { return 0; }
+        let mut prev = self.cursor - 1;
+        while prev > 0 && !self.input.is_char_boundary(prev) { prev -= 1; }
+        prev
+    }
+    /// Byte position of the char after the cursor (for Delete/Right).
+    fn cursor_next_byte(&self) -> usize {
+        if self.cursor >= self.input.len() { return self.input.len(); }
+        let mut next = self.cursor + 1;
+        while next < self.input.len() && !self.input.is_char_boundary(next) { next += 1; }
+        next
     }
     fn update_slash_popup(&mut self) {
         if !self.input.starts_with('/') { self.popup = Popup::None; return; }
@@ -155,11 +174,28 @@ pub fn run_tui_turn(terminal: &mut DefaultTerminal, app: &mut TuiApp) -> io::Res
                             app.input.clear(); app.cursor = 0; app.popup = Popup::None;
                         }
                         KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => return Ok(TuiAction::Exit),
-                        KeyCode::Char(ch) => { app.input.insert(app.cursor, ch); app.cursor += 1; app.update_slash_popup(); }
-                        KeyCode::Backspace => { if app.cursor > 0 { app.input.remove(app.cursor - 1); app.cursor -= 1; app.update_slash_popup(); } }
-                        KeyCode::Delete => { if app.cursor < app.input.len() { app.input.remove(app.cursor); app.update_slash_popup(); } }
-                        KeyCode::Left => app.cursor = app.cursor.saturating_sub(1),
-                        KeyCode::Right => app.cursor = (app.cursor + 1).min(app.input.len()),
+                        KeyCode::Char(ch) => {
+                            let len = ch.len_utf8();
+                            app.input.insert(app.cursor, ch);
+                            app.cursor += len;
+                            app.update_slash_popup();
+                        }
+                        KeyCode::Backspace => {
+                            if app.cursor > 0 {
+                                let prev = app.cursor_prev_byte();
+                                app.input.remove(prev);
+                                app.cursor = prev;
+                                app.update_slash_popup();
+                            }
+                        }
+                        KeyCode::Delete => {
+                            if app.cursor < app.input.len() {
+                                app.input.remove(app.cursor);
+                                app.update_slash_popup();
+                            }
+                        }
+                        KeyCode::Left => app.cursor = app.cursor_prev_byte(),
+                        KeyCode::Right => app.cursor = app.cursor_next_byte(),
                         KeyCode::Home => app.cursor = 0,
                         KeyCode::End => app.cursor = app.input.len(),
                         KeyCode::Tab => { if let Popup::SlashCommands{ref matches,..}=app.popup { if let Some((n,_))=matches.first() { app.input=n.clone(); app.cursor=app.input.len(); app.update_slash_popup(); } } }
@@ -236,8 +272,8 @@ pub fn render(f: &mut Frame, app: &TuiApp) {
         }
     }
 
-    // Input — char-position cursor for CJK safety
-    let cp = app.cursor.min(app.input.chars().count());
+    // Input — convert byte cursor to char position for display
+    let cp = app.cursor_char_pos();
     let before: String = app.input.chars().take(cp).collect();
     let at: char = app.input.chars().nth(cp).unwrap_or(' ');
     let after: String = app.input.chars().skip(cp + 1).collect();
@@ -256,4 +292,56 @@ pub fn render(f: &mut Frame, app: &TuiApp) {
         Paragraph::new(status_text).block(Block::default().borders(Borders::TOP).border_style(Style::default().fg(Color::Gray))),
         chunks[3],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_app() -> TuiApp {
+        TuiApp::new(vec!["/help".into()], ColorTheme::default())
+    }
+
+    #[test]
+    fn cursor_moves_by_char_not_byte() {
+        let mut app = make_app();
+        app.input = String::from("今");
+        app.cursor = 3;
+        assert_eq!(app.cursor_char_pos(), 1);
+        app.cursor = app.cursor_prev_byte();
+        assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn backspace_removes_cjk() {
+        let mut app = make_app();
+        app.input = String::from("今天");
+        app.cursor = 6;
+        let prev = app.cursor_prev_byte();
+        app.input.remove(prev);
+        app.cursor = prev;
+        assert_eq!(app.input, "今");
+    }
+
+    #[test]
+    fn insert_cjk_char() {
+        let mut app = make_app();
+        app.input = String::from("ab");
+        app.cursor = 1;
+        let ch = '今';
+        app.input.insert(app.cursor, ch);
+        app.cursor += ch.len_utf8();
+        assert_eq!(app.input, "a今b");
+        assert_eq!(app.cursor_char_pos(), 2);
+    }
+
+    #[test]
+    fn mixed_cjk_ascii_cursor() {
+        let mut app = make_app();
+        app.input = String::from("hi你好");
+        app.cursor = app.input.len();
+        assert_eq!(app.cursor_char_pos(), 4);
+        for _ in 0..4 { app.cursor = app.cursor_prev_byte(); }
+        assert_eq!(app.cursor, 0);
+    }
 }
