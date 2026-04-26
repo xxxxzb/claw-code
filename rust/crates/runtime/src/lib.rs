@@ -12,6 +12,7 @@ mod compact;
 mod config;
 pub mod config_validate;
 mod conversation;
+mod file_edit;
 mod file_ops;
 mod git_context;
 pub mod green_contract;
@@ -34,6 +35,7 @@ mod prompt;
 pub mod recovery_recipes;
 mod remote;
 pub mod sandbox;
+mod security;
 mod session;
 pub mod session_control;
 pub use session_control::SessionStore;
@@ -71,10 +73,14 @@ pub use config_validate::{
 pub use conversation::{
     auto_compaction_threshold_from_env, ApiClient, ApiRequest, AssistantEvent, AutoCompactionEvent,
     ConversationRuntime, PromptCacheEvent, RuntimeError, StaticToolExecutor, ToolError,
-    ToolExecutor, TurnSummary,
+    ToolExecutor, TurnSummary, DEFAULT_MAX_ITERATIONS,
+};
+pub use file_edit::{
+    perform_edit as edit_file, EditError, EditErrorCode, FoundMatch, find_exact_match,
+    format_diff,
 };
 pub use file_ops::{
-    edit_file, glob_search, grep_search, read_file, write_file, EditFileOutput, GlobSearchOutput,
+    glob_search, grep_search, read_file, write_file, EditFileOutput, GlobSearchOutput,
     GrepSearchInput, GrepSearchOutput, ReadFileOutput, StructuredPatchHunk, TextFilePayload,
     WriteFileOutput,
 };
@@ -148,6 +154,9 @@ pub use sandbox::{
     resolve_sandbox_status, resolve_sandbox_status_for_request, ContainerEnvironment,
     FilesystemIsolationMode, LinuxSandboxCommand, SandboxConfig, SandboxDetectionInputs,
     SandboxRequest, SandboxStatus,
+};
+pub use security::{
+    detect_command_injection, scan_for_secrets, InjectionWarning, SecretKind, SecretMatch,
 };
 pub use session::{
     ContentBlock, ConversationMessage, MessageRole, Session, SessionCompaction, SessionError,

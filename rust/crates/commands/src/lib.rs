@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use plugins::{PluginError, PluginLoadFailure, PluginManager, PluginSummary};
 use runtime::{
-    compact_session, CompactionConfig, ConfigLoader, ConfigSource, McpOAuthConfig, McpServerConfig,
-    ScopedMcpServerConfig, Session,
+    compact_session, CompactionConfig, ConfigLoader, ConfigSource, ContentBlock, MessageRole,
+    McpOAuthConfig, McpServerConfig, ScopedMcpServerConfig, Session,
 };
 use serde_json::{json, Value};
 
@@ -4103,9 +4103,56 @@ pub fn handle_slash_command(
             message: render_slash_command_help(),
             session: session.clone(),
         }),
+        SlashCommand::Commit => Some(SlashCommandResult {
+            message: build_commit_prompt(),
+            session: session.clone(),
+        }),
+        SlashCommand::Review { .. } => Some(SlashCommandResult {
+            message: build_review_prompt(),
+            session: session.clone(),
+        }),
+        SlashCommand::Doctor => Some(SlashCommandResult {
+            message: build_doctor_report(),
+            session: session.clone(),
+        }),
+        SlashCommand::Stats => Some(SlashCommandResult {
+            message: build_stats_report(session),
+            session: session.clone(),
+        }),
+        SlashCommand::Rename { name } => Some(SlashCommandResult {
+            message: build_rename_prompt(name.as_deref().unwrap_or("unnamed")),
+            session: session.clone(),
+        }),
+        SlashCommand::Effort { level } => Some(SlashCommandResult {
+            message: build_effort_prompt(level.as_deref().unwrap_or("medium")),
+            session: session.clone(),
+        }),
+        SlashCommand::Summary => Some(SlashCommandResult {
+            message: build_summary_prompt(),
+            session: session.clone(),
+        }),
+        SlashCommand::Memory => Some(SlashCommandResult {
+            message: build_memory_prompt(session),
+            session: session.clone(),
+        }),
+        SlashCommand::Mcp { .. } => Some(SlashCommandResult {
+            message: build_mcp_prompt(),
+            session: session.clone(),
+        }),
+        SlashCommand::Plugins { .. } => Some(SlashCommandResult {
+            message: build_plugins_report(),
+            session: session.clone(),
+        }),
+        SlashCommand::Tasks { .. } => Some(SlashCommandResult {
+            message: build_tasks_prompt(),
+            session: session.clone(),
+        }),
+        SlashCommand::Agents { .. } => Some(SlashCommandResult {
+            message: build_agents_prompt(),
+            session: session.clone(),
+        }),
         SlashCommand::Status
         | SlashCommand::Bughunter { .. }
-        | SlashCommand::Commit
         | SlashCommand::Pr { .. }
         | SlashCommand::Issue { .. }
         | SlashCommand::Ultraplan { .. }
@@ -4118,28 +4165,21 @@ pub fn handle_slash_command(
         | SlashCommand::Cost
         | SlashCommand::Resume { .. }
         | SlashCommand::Config { .. }
-        | SlashCommand::Mcp { .. }
-        | SlashCommand::Memory
         | SlashCommand::Init
         | SlashCommand::Diff
         | SlashCommand::Version
         | SlashCommand::Export { .. }
         | SlashCommand::Session { .. }
-        | SlashCommand::Plugins { .. }
-        | SlashCommand::Agents { .. }
         | SlashCommand::Skills { .. }
-        | SlashCommand::Doctor
         | SlashCommand::Login
         | SlashCommand::Logout
         | SlashCommand::Vim
         | SlashCommand::Upgrade
-        | SlashCommand::Stats
         | SlashCommand::Share
         | SlashCommand::Feedback
         | SlashCommand::Files
         | SlashCommand::Fast
         | SlashCommand::Exit
-        | SlashCommand::Summary
         | SlashCommand::Desktop
         | SlashCommand::Brief
         | SlashCommand::Advisor
@@ -4151,17 +4191,13 @@ pub fn handle_slash_command(
         | SlashCommand::Keybindings
         | SlashCommand::PrivacySettings
         | SlashCommand::Plan { .. }
-        | SlashCommand::Review { .. }
-        | SlashCommand::Tasks { .. }
         | SlashCommand::Theme { .. }
         | SlashCommand::Voice { .. }
         | SlashCommand::Usage { .. }
-        | SlashCommand::Rename { .. }
         | SlashCommand::Copy { .. }
         | SlashCommand::Hooks { .. }
         | SlashCommand::Context { .. }
         | SlashCommand::Color { .. }
-        | SlashCommand::Effort { .. }
         | SlashCommand::Branch { .. }
         | SlashCommand::Rewind { .. }
         | SlashCommand::Ide { .. }
@@ -4171,6 +4207,391 @@ pub fn handle_slash_command(
         | SlashCommand::History { .. }
         | SlashCommand::Unknown(_) => None,
     }
+}
+
+fn build_memory_prompt(session: &Session) -> String {
+    let memory_path = find_memory_file();
+
+    let mut prompt = String::from("## Memory System\n\n");
+
+    if let Some(ref path) = memory_path {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let line_count = content.lines().count();
+            prompt.push_str(&format!(
+                "**MEMORY.md** exists at `{}` ({} lines)\n\n",
+                path.display(),
+                line_count
+            ));
+            prompt.push_str("### Current Memory Contents\n\n");
+            prompt.push_str("```markdown\n");
+            // Show a preview of existing memories
+            for line in content.lines().take(80) {
+                prompt.push_str(line);
+                prompt.push('\n');
+            }
+            if content.lines().count() > 80 {
+                prompt.push_str("\n... (truncated)\n");
+            }
+            prompt.push_str("```\n\n");
+        }
+    } else {
+        prompt.push_str("No MEMORY.md file found. A new one will be created at the project root.\n\n");
+    }
+
+    prompt.push_str("### Update Memory\n\n");
+    prompt.push_str("Review the conversation so far and suggest updates to MEMORY.md:\n");
+    prompt.push_str("1. Identify **key facts** about the user (preferences, role, goals)\n");
+    prompt.push_str("2. Extract **project decisions** (architecture choices, constraints)\n");
+    prompt.push_str("3. Note **important feedback** the user has given\n");
+    prompt.push_str("4. Use `edit_file` or `write_file` to update the MEMORY.md file\n");
+    prompt.push_str("5. Keep entries concise and factual — remove outdated information\n\n");
+
+    let user_turns = session.messages.iter()
+        .filter(|m| matches!(m.role, MessageRole::User))
+        .count();
+    prompt.push_str(&format!(
+        "**Session context**: {user_turns} user messages in this session.\n"
+    ));
+
+    if let Some(ref path) = memory_path {
+        prompt.push_str(&format!(
+            "**Memory file**: `{}`\n",
+            path.display()
+        ));
+    } else {
+        prompt.push_str("**Memory file**: Create `./MEMORY.md` in the workspace root.\n");
+    }
+
+    prompt
+}
+
+fn find_memory_file() -> Option<PathBuf> {
+    // Check CLAUDE.md first (user-level)
+    if let Ok(home) = std::env::var("HOME") {
+        let claude_md = Path::new(&home).join(".claude").join("CLAUDE.md");
+        if claude_md.exists() {
+            return Some(claude_md);
+        }
+    }
+
+    // Check project-level
+    if let Ok(cwd) = std::env::current_dir() {
+        for name in &["MEMORY.md", "CLAUDE.md"] {
+            let path = cwd.join(name);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+
+    None
+}
+
+fn build_doctor_report() -> String {
+    let mut report = String::from("## Environment Diagnostic Report\n\n");
+
+    // OS info
+    report.push_str(&format!("**OS**: {}\n", std::env::consts::OS));
+    report.push_str(&format!("**Arch**: {}\n\n", std::env::consts::ARCH));
+
+    // Rust toolchain
+    let rustc = run_cmd("rustc", &["--version"]);
+    let cargo = run_cmd("cargo", &["--version"]);
+    report.push_str("### Rust\n");
+    report.push_str(&format!("- rustc: {}\n", rustc.unwrap_or_else(|| "not found".into())));
+    report.push_str(&format!("- cargo: {}\n\n", cargo.unwrap_or_else(|| "not found".into())));
+
+    // Git
+    let git = run_cmd("git", &["--version"]);
+    report.push_str("### Git\n");
+    report.push_str(&format!("- git: {}\n\n", git.unwrap_or_else(|| "not found".into())));
+
+    // API Key
+    let has_anthropic = std::env::var("ANTHROPIC_API_KEY").is_ok();
+    let has_openai = std::env::var("OPENAI_API_KEY").is_ok();
+    report.push_str("### API Keys\n");
+    report.push_str(&format!(
+        "- ANTHROPIC_API_KEY: {}\n",
+        if has_anthropic { "configured" } else { "missing" }
+    ));
+    report.push_str(&format!(
+        "- OPENAI_API_KEY: {}\n\n",
+        if has_openai { "configured" } else { "missing" }
+    ));
+
+    // Workspace
+    if let Ok(cwd) = std::env::current_dir() {
+        report.push_str(&format!("### Workspace\n- CWD: {}\n", cwd.display()));
+
+        // Check CLAUDE.md
+        if cwd.join("CLAUDE.md").exists() {
+            report.push_str("- CLAUDE.md: found\n");
+        }
+        if cwd.join(".claude").is_dir() {
+            report.push_str("- .claude/: found\n");
+        }
+
+        // Git status
+        if run_git(&["rev-parse", "--is-inside-work-tree"]) == "true" {
+            let branch = run_git(&["branch", "--show-current"]);
+            let status = run_git(&["status", "--short"]);
+            report.push_str(&format!("- Git branch: {}\n", branch));
+            if !status.is_empty() {
+                let changed = status.lines().count();
+                report.push_str(&format!("- Uncommitted changes: {changed} files\n"));
+            }
+        }
+    }
+
+    report
+}
+
+fn build_stats_report(session: &Session) -> String {
+    let messages_len = session.messages.len();
+    let user_turns = session.messages.iter()
+        .filter(|m| matches!(m.role, MessageRole::User))
+        .count();
+    let assistant_turns = session.messages.iter()
+        .filter(|m| matches!(m.role, MessageRole::Assistant))
+        .count();
+
+    let mut report = String::from("## Session Statistics\n\n");
+    report.push_str(&format!("- **Messages**: {messages_len}\n"));
+    report.push_str(&format!("- **User turns**: {user_turns}\n"));
+    report.push_str(&format!("- **Assistant turns**: {assistant_turns}\n"));
+
+    let created_ms = session.created_at_ms;
+    if created_ms > 0 {
+        let mins_since = (std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis() as u64)
+            .saturating_sub(created_ms)) / 60_000;
+        report.push_str(&format!("- **Session age**: ~{mins_since}m\n"));
+    }
+
+    let approx_chars: usize = session.messages.iter()
+        .flat_map(|m| &m.blocks)
+        .map(|b| match b {
+            ContentBlock::Text { text } => text.len(),
+            _ => 0,
+        })
+        .sum();
+    report.push_str(&format!("- **Approx chars**: {approx_chars}\n"));
+    report.push_str(&format!("- **Approx tokens**: ~{}\n", approx_chars / 4));
+
+    report
+}
+
+fn build_rename_prompt(name: &str) -> String {
+    format!(
+        "Rename the current session to: {}\n\n\
+         Please update the session metadata and confirm the rename.",
+        name
+    )
+}
+
+fn build_effort_prompt(level: &str) -> String {
+    let effort = match level.to_lowercase().as_str() {
+        "low" | "minimal" => "minimal reasoning effort — prefer quick, straightforward answers",
+        "medium" | "balanced" => "balanced reasoning effort — think through problems but don't over-analyze",
+        "high" | "max" | "maximum" => "maximum reasoning effort — deeply analyze problems, consider edge cases, and provide thorough solutions",
+        _ => return format!("Unknown effort level: '{level}'. Use: low, medium, or high."),
+    };
+
+    format!(
+        "System instruction: From now on, use **{effort}**.\n\n\
+         Adjust your thinking depth and response style accordingly for all subsequent messages in this session."
+    )
+}
+
+fn build_summary_prompt() -> String {
+    String::from(
+        "## Session Summary\n\n\
+         Please summarize this conversation:\n\n\
+         1. **Key topics** discussed\n\
+         2. **Files modified** and what changed\n\
+         3. **Decisions made** and their rationale\n\
+         4. **Open issues** or follow-up tasks needed\n\n\
+         Format the summary in clear, concise bullet points.",
+    )
+}
+
+fn build_mcp_prompt() -> String {
+    String::from(
+        "## MCP Server Management\n\n\
+         Manage MCP (Model Context Protocol) servers:\n\n\
+         1. **List servers**: `/mcp list` — show all configured MCP servers\n\
+         2. **Show server**: `/mcp show <name>` — display server details and tools\n\
+         3. **Add server**: `/mcp add <name> <command>` — register a new stdio MCP server\n\
+         4. **Remove server**: `/mcp remove <name>` — unregister an MCP server\n\
+         5. **Restart server**: `/mcp restart <name>` — restart a running server\n\n\
+         MCP servers communicate via JSON-RPC 2.0 over stdio and expose their tools automatically.\n",
+    )
+}
+
+fn build_plugins_report() -> String {
+    let mut report = String::from("## Plugin System\n\n");
+    let node_version = run_cmd("node", &["--version"]);
+    let npm_version = run_cmd("npm", &["--version"]);
+    report.push_str("### Runtime\n");
+    report.push_str(&format!("- Node.js: {}\n", node_version.unwrap_or_else(|| "not installed".into())));
+    report.push_str(&format!("- npm: {}\n\n", npm_version.unwrap_or_else(|| "not installed".into())));
+
+    if let Ok(cwd) = std::env::current_dir() {
+        report.push_str("### Installed Plugins\n");
+        let mut found = false;
+        for dir in &[cwd.join(".claude").join("plugins"), cwd.join("node_modules")] {
+            if dir.exists() {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        if let Some(name) = entry.path().file_name().and_then(|n| n.to_str()) {
+                            if !name.starts_with('.') {
+                                report.push_str(&format!("- `{name}`\n"));
+                                found = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            report.push_str("No plugins detected. Install via npm or add to `.claude/plugins/`\n");
+        }
+    }
+    report.push_str("\n### Management\n- List: `/plugins`\n- Install: Place plugin files in `.claude/plugins/`\n- Node.js plugins communicate via JSON-RPC over stdio\n");
+    report
+}
+
+fn build_tasks_prompt() -> String {
+    String::from(
+        "## Task Management\n\n\
+         Review the current task list and project state.\n\n\
+         1. **View tasks**: List all active tasks and their status\n\
+         2. **Create task**: Define a new task with description and dependencies\n\
+         3. **Update task**: Mark tasks as in_progress, completed, or add notes\n\
+         4. **Check dependencies**: Ensure task ordering is correct\n\n\
+         Use the task tools to manage work items.\n",
+    )
+}
+
+fn build_agents_prompt() -> String {
+    String::from(
+        "## Agent Management\n\n\
+         Manage parallel execution agents:\n\n\
+         1. **List agents**: Show all active agents and their capabilities\n\
+         2. **Dispatch**: Assign tasks to specialized agents\n\
+         3. **Monitor**: Check agent status and output\n\n\
+         Available agent types:\n\
+         - **Explore**: Codebase search and analysis\n\
+         - **Plan**: Implementation planning\n\
+         - **Code-reviewer**: Quality review\n\
+         - **Security-reviewer**: Vulnerability scanning\n\n\
+         Use `Task` or `Agent` tools to spawn and manage agents.\n",
+    )
+}
+
+fn run_cmd(program: &str, args: &[&str]) -> Option<String> {
+    std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+fn run_git(args: &[&str]) -> String {
+    std::process::Command::new("git")
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn build_commit_prompt() -> String {
+    let branch = run_git(&["branch", "--show-current"]);
+    let status = run_git(&["status", "--short"]);
+    let diff = run_git(&["diff", "--staged"]);
+    let diff_unstaged = run_git(&["diff"]);
+    let log = run_git(&["log", "--oneline", "-10"]);
+
+    let mut prompt = String::from("## Create a Git Commit\n\n");
+    prompt.push_str("You are about to create a git commit. Please:\n\n");
+    prompt.push_str("1. Review the git context below\n");
+    prompt.push_str("2. Stage relevant files with `git add`\n");
+    prompt.push_str("3. Create a commit with a descriptive message following conventional commits format (feat/fix/refactor/docs/test/chore)\n\n");
+
+    prompt.push_str("### Git Context\n\n");
+    if !branch.is_empty() {
+        prompt.push_str(&format!("**Branch**: `{branch}`\n\n"));
+    }
+
+    if !status.is_empty() {
+        prompt.push_str(&format!("**Status**:\n```\n{status}\n```\n\n"));
+    }
+
+    if !diff.is_empty() {
+        prompt.push_str(&format!("**Staged Diff**:\n```diff\n{diff}\n```\n\n"));
+    }
+
+    if !diff_unstaged.is_empty() {
+        prompt.push_str(&format!("**Unstaged Diff**:\n```diff\n{diff_unstaged}\n```\n\n"));
+    }
+
+    if !log.is_empty() {
+        prompt.push_str(&format!("**Recent Commits**:\n```\n{log}\n```\n\n"));
+    }
+
+    prompt.push_str("**Instructions**:\n");
+    prompt.push_str("- Write the commit message in English\n");
+    prompt.push_str("- Follow conventional commits: `<type>: <description>`\n");
+    prompt.push_str("- Use `git add -A` to stage all changes, or selectively stage files\n");
+    prompt.push_str("- Push is NOT required — just create the commit\n");
+
+    prompt
+}
+
+fn build_review_prompt() -> String {
+    let branch = run_git(&["branch", "--show-current"]);
+    let main_branch = run_git(&["rev-parse", "--abbrev-ref", "HEAD@{upstream}"]);
+    let base = if main_branch.is_empty() {
+        run_git(&["merge-base", "HEAD", "main"])
+    } else {
+        run_git(&["merge-base", "HEAD", &main_branch])
+    };
+
+    let diff = if !base.is_empty() {
+        run_git(&["diff", &format!("{base}...HEAD")])
+    } else {
+        run_git(&["diff", "HEAD~10..HEAD"])
+    };
+
+    let log = if !base.is_empty() {
+        run_git(&["log", "--oneline", &format!("{base}..HEAD")])
+    } else {
+        String::new()
+    };
+
+    let mut prompt = String::from("## Code Review Request\n\n");
+    prompt.push_str("Review the following changes and provide:\n\n");
+    prompt.push_str("1. **Summary**: What these changes achieve\n");
+    prompt.push_str("2. **Issues**: Any bugs, logic errors, or edge cases missed\n");
+    prompt.push_str("3. **Security**: Potential vulnerabilities or unsafe patterns\n");
+    prompt.push_str("4. **Style**: Code quality and consistency issues\n");
+    prompt.push_str("5. **Suggestions**: Improvements and alternative approaches\n\n");
+
+    if !branch.is_empty() {
+        prompt.push_str(&format!("**Branch**: `{branch}`\n\n"));
+    }
+
+    if !log.is_empty() {
+        prompt.push_str(&format!("**Commits**:\n```\n{log}\n```\n\n"));
+    }
+
+    if !diff.is_empty() {
+        prompt.push_str(&format!("**Diff**:\n```diff\n{diff}\n```\n\n"));
+    }
+
+    prompt
 }
 
 #[cfg(test)]
@@ -4866,7 +5287,8 @@ mod tests {
         assert!(
             handle_slash_command("/bughunter", &session, CompactionConfig::default()).is_none()
         );
-        assert!(handle_slash_command("/commit", &session, CompactionConfig::default()).is_none());
+        assert!(handle_slash_command("/commit", &session, CompactionConfig::default()).is_some());
+        assert!(handle_slash_command("/review", &session, CompactionConfig::default()).is_some());
         assert!(handle_slash_command("/pr", &session, CompactionConfig::default()).is_none());
         assert!(handle_slash_command("/issue", &session, CompactionConfig::default()).is_none());
         assert!(
@@ -4910,7 +5332,7 @@ mod tests {
         assert!(
             handle_slash_command("/config env", &session, CompactionConfig::default()).is_none()
         );
-        assert!(handle_slash_command("/mcp list", &session, CompactionConfig::default()).is_none());
+        assert!(handle_slash_command("/mcp list", &session, CompactionConfig::default()).is_some());
         assert!(handle_slash_command("/diff", &session, CompactionConfig::default()).is_none());
         assert!(handle_slash_command("/version", &session, CompactionConfig::default()).is_none());
         assert!(
@@ -4921,7 +5343,7 @@ mod tests {
             handle_slash_command("/session list", &session, CompactionConfig::default()).is_none()
         );
         assert!(
-            handle_slash_command("/plugins list", &session, CompactionConfig::default()).is_none()
+            handle_slash_command("/plugins list", &session, CompactionConfig::default()).is_some()
         );
     }
 

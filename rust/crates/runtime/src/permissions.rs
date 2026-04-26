@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use glob::Pattern;
+use regex::Regex;
 use serde_json::Value;
 
 use crate::config::RuntimePermissionRuleConfig;
@@ -102,6 +104,10 @@ pub struct PermissionPolicy {
     allow_rules: Vec<PermissionRule>,
     deny_rules: Vec<PermissionRule>,
     ask_rules: Vec<PermissionRule>,
+    /// Session-level temporary authorizations (tool_name → PermissionMode grant).
+    temp_grants: BTreeMap<String, PermissionMode>,
+    /// Rule priority level: lower = higher priority (0 = CLI, 1 = user, 2 = project, 3 = local).
+    priority: u8,
 }
 
 impl PermissionPolicy {
@@ -113,7 +119,56 @@ impl PermissionPolicy {
             allow_rules: Vec::new(),
             deny_rules: Vec::new(),
             ask_rules: Vec::new(),
+            temp_grants: BTreeMap::new(),
+            priority: 3, // Default: local level (lowest priority)
         }
+    }
+
+    /// Set the rule priority level. 0 = CLI (highest), 1 = user, 2 = project, 3 = local (lowest).
+    #[must_use]
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = priority.min(3);
+        self
+    }
+
+    /// Merge rules from a lower-priority source. Lower-priority rules are
+    /// appended after existing higher-priority rules.
+    #[must_use]
+    pub fn merge_lower_priority(mut self, config: &RuntimePermissionRuleConfig) -> Self {
+        self.allow_rules.extend(
+            config.allow().iter().map(|rule| PermissionRule::parse(rule)),
+        );
+        self.deny_rules.extend(
+            config.deny().iter().map(|rule| PermissionRule::parse(rule)),
+        );
+        self.ask_rules.extend(
+            config.ask().iter().map(|rule| PermissionRule::parse(rule)),
+        );
+        self
+    }
+
+    /// Merge tool requirements from another source.
+    pub fn merge_tool_requirements(&mut self, requirements: BTreeMap<String, PermissionMode>) {
+        for (tool, mode) in requirements {
+            self.tool_requirements.entry(tool).or_insert(mode);
+        }
+    }
+
+    /// Grant temporary permission for a tool (session-level, cleared on exit).
+    pub fn grant_temp(&mut self, tool_name: &str, mode: PermissionMode) {
+        self.temp_grants.insert(tool_name.to_string(), mode);
+    }
+
+    /// Revoke a temporary grant.
+    pub fn revoke_temp(&mut self, tool_name: &str) {
+        self.temp_grants.remove(tool_name);
+    }
+
+    /// Check if a tool has a temporary grant meeting the required mode.
+    pub fn check_temp_grant(&self, tool_name: &str, required: PermissionMode) -> bool {
+        self.temp_grants
+            .get(tool_name)
+            .is_some_and(|&granted| granted >= required)
     }
 
     #[must_use]
@@ -179,6 +234,12 @@ impl PermissionPolicy {
         context: &PermissionContext,
         prompter: Option<&mut dyn PermissionPrompter>,
     ) -> PermissionOutcome {
+        // Check temporary grants first — they override all rules
+        let required = self.required_mode_for(tool_name);
+        if self.check_temp_grant(tool_name, required) {
+            return PermissionOutcome::Allow;
+        }
+
         if let Some(rule) = Self::find_matching_rule(&self.deny_rules, tool_name, input) {
             return PermissionOutcome::Deny {
                 reason: format!(
@@ -344,6 +405,10 @@ enum PermissionRuleMatcher {
     Any,
     Exact(String),
     Prefix(String),
+    /// Glob pattern matching (e.g., `src/**`, `*.rs`)
+    Glob(String),
+    /// Regex pattern matching (e.g., `^git (push|commit)`)
+    Regex(String),
 }
 
 impl PermissionRule {
@@ -379,13 +444,30 @@ impl PermissionRule {
             return false;
         }
 
+        let subject = extract_permission_subject(input);
+
         match &self.matcher {
             PermissionRuleMatcher::Any => true,
             PermissionRuleMatcher::Exact(expected) => {
-                extract_permission_subject(input).is_some_and(|candidate| candidate == *expected)
+                subject.as_deref().is_some_and(|candidate| candidate == *expected)
             }
-            PermissionRuleMatcher::Prefix(prefix) => extract_permission_subject(input)
-                .is_some_and(|candidate| candidate.starts_with(prefix)),
+            PermissionRuleMatcher::Prefix(prefix) => {
+                subject.as_deref().is_some_and(|candidate| candidate.starts_with(prefix))
+            }
+            PermissionRuleMatcher::Glob(pattern) => {
+                let Some(ref candidate) = subject else {
+                    return false;
+                };
+                Pattern::new(pattern)
+                    .is_ok_and(|pat| pat.matches(candidate))
+            }
+            PermissionRuleMatcher::Regex(pattern) => {
+                let Some(ref candidate) = subject else {
+                    return false;
+                };
+                Regex::new(pattern)
+                    .is_ok_and(|re| re.is_match(candidate))
+            }
         }
     }
 }
@@ -396,6 +478,10 @@ fn parse_rule_matcher(content: &str) -> PermissionRuleMatcher {
         PermissionRuleMatcher::Any
     } else if let Some(prefix) = unescaped.strip_suffix(":*") {
         PermissionRuleMatcher::Prefix(prefix.to_string())
+    } else if let Some(pattern) = unescaped.strip_prefix("regex:") {
+        PermissionRuleMatcher::Regex(pattern.to_string())
+    } else if unescaped.contains('*') {
+        PermissionRuleMatcher::Glob(unescaped)
     } else {
         PermissionRuleMatcher::Exact(unescaped)
     }
@@ -679,5 +765,101 @@ mod tests {
             prompter.seen[0].reason.as_deref(),
             Some("hook requested confirmation")
         );
+    }
+
+    #[test]
+    fn glob_rule_matches_file_pattern() {
+        let rules = RuntimePermissionRuleConfig::new(
+            vec!["edit_file(src/**)".to_string()],
+            Vec::new(),
+            Vec::new(),
+        );
+        let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("edit_file", PermissionMode::WorkspaceWrite)
+            .with_permission_rules(&rules);
+
+        assert_eq!(
+            policy.authorize("edit_file", r#"{"filePath":"src/main.rs"}"#, None),
+            PermissionOutcome::Allow
+        );
+        assert_eq!(
+            policy.authorize("edit_file", r#"{"filePath":"src/components/mod.rs"}"#, None),
+            PermissionOutcome::Allow
+        );
+    }
+
+    #[test]
+    fn temp_grant_overrides_deny_rules() {
+        let rules = RuntimePermissionRuleConfig::new(
+            Vec::new(),
+            vec!["bash(rm *)".to_string()],
+            Vec::new(),
+        );
+        let mut policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+            .with_permission_rules(&rules);
+
+        // Without temp grant, rm command is denied
+        assert!(matches!(
+            policy.authorize("bash", r#"{"command":"rm file.txt"}"#, None),
+            PermissionOutcome::Deny { .. }
+        ));
+
+        // With temp grant for bash at DangerFullAccess, it's allowed
+        policy.grant_temp("bash", PermissionMode::DangerFullAccess);
+        assert_eq!(
+            policy.authorize("bash", r#"{"command":"rm file.txt"}"#, None),
+            PermissionOutcome::Allow
+        );
+
+        // Revoking the grant restores the deny
+        policy.revoke_temp("bash");
+        assert!(matches!(
+            policy.authorize("bash", r#"{"command":"rm file.txt"}"#, None),
+            PermissionOutcome::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn priority_cli_deny_overrides_project_allow() {
+        // CLI deny (high priority) set first, project allow (low priority) merged after
+        let cli_rules = RuntimePermissionRuleConfig::new(
+            Vec::new(),
+            vec!["bash(rm *)".to_string()],
+            Vec::new(),
+        );
+        let project_rules = RuntimePermissionRuleConfig::new(
+            vec!["bash(rm *)".to_string()],
+            Vec::new(),
+            Vec::new(),
+        );
+
+        let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+            .with_permission_rules(&cli_rules)     // CLI: deny rm (highest priority)
+            .merge_lower_priority(&project_rules);  // Project: allow rm (lower priority)
+
+        // CLI deny wins because it's checked first in deny rules
+        assert!(matches!(
+            policy.authorize("bash", r#"{"command":"rm file.txt"}"#, None),
+            PermissionOutcome::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn glob_rule_rejects_non_matching_path() {
+        let rules = RuntimePermissionRuleConfig::new(
+            vec!["edit_file(src/**)".to_string()],
+            Vec::new(),
+            Vec::new(),
+        );
+        let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("edit_file", PermissionMode::WorkspaceWrite)
+            .with_permission_rules(&rules);
+
+        assert!(matches!(
+            policy.authorize("edit_file", r#"{"filePath":"/etc/passwd"}"#, None),
+            PermissionOutcome::Deny { .. }
+        ));
     }
 }

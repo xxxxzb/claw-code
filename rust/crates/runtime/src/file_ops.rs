@@ -15,6 +15,9 @@ const MAX_READ_SIZE: u64 = 10 * 1024 * 1024;
 /// Maximum file size that can be written (10 MB).
 const MAX_WRITE_SIZE: usize = 10 * 1024 * 1024;
 
+/// Absolute maximum file size — refuse to read anything larger (1 GB).
+const ABSOLUTE_MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024;
+
 /// Check whether a file appears to contain binary content by examining
 /// the first chunk for NUL bytes.
 fn is_binary_file(path: &Path) -> io::Result<bool> {
@@ -23,6 +26,110 @@ fn is_binary_file(path: &Path) -> io::Result<bool> {
     let mut buffer = [0u8; 8192];
     let bytes_read = file.read(&mut buffer)?;
     Ok(buffer[..bytes_read].contains(&0))
+}
+
+/// Auto-detect file encoding and read as UTF-8 string.
+/// Tries UTF-8 first, then UTF-16 (with BOM detection for LE/BE).
+fn read_file_with_encoding_detection(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+
+    // Try UTF-8 first
+    match String::from_utf8(bytes.clone()) {
+        Ok(s) => return Ok(s),
+        Err(_) => {}
+    }
+
+    // Try UTF-16 with BOM detection
+    if let Some(s) = decode_utf16(&bytes) {
+        return Ok(s);
+    }
+
+    // Fall back to lossy UTF-8
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn decode_utf16(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 2 {
+        return None;
+    }
+
+    // UTF-16 BE with BOM
+    if bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+            .collect();
+        return String::from_utf16(&u16s).ok();
+    }
+
+    // UTF-16 LE with BOM
+    if bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        return String::from_utf16(&u16s).ok();
+    }
+
+    None
+}
+
+/// Format directory listing in `ls -la` style.
+fn list_directory(dir: &Path) -> io::Result<String> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut readme_content = String::new();
+
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_type = if metadata.is_dir() {
+            "dir"
+        } else if metadata.is_symlink() {
+            "symlink"
+        } else {
+            "file"
+        };
+        let size = if metadata.is_file() {
+            format!("{}", metadata.len())
+        } else {
+            "-".to_string()
+        };
+        entries.push(format!("{file_type:>7}  {size:>10}  {name}"));
+
+        // Capture README content if present
+        if name.to_lowercase().starts_with("readme") && metadata.is_file() {
+            if let Ok(content) = fs::read_to_string(entry.path()) {
+                readme_content = content;
+            }
+        }
+    }
+
+    entries.sort();
+
+    let mut output = format!("Directory listing for {}:\n\n", dir.display());
+    for entry in &entries {
+        output.push_str(entry);
+        output.push('\n');
+    }
+
+    if !readme_content.is_empty() {
+        let preview: String = readme_content
+            .lines()
+            .take(30)
+            .collect::<Vec<&str>>()
+            .join("\n");
+        output.push_str("\n── README preview ──\n");
+        output.push_str(&preview);
+        if readme_content.lines().count() > 30 {
+            output.push_str("\n... (truncated)");
+        }
+    }
+
+    Ok(output)
 }
 
 /// Validate that a resolved path stays within the given workspace root.
@@ -172,6 +279,15 @@ pub struct GrepSearchOutput {
 }
 
 /// Reads a text file and returns a line-windowed payload.
+///
+/// Supports:
+/// - Directory paths: returns `ls -la` style listing with README preview
+/// - Absolute file size guard (1 GB)
+/// - File size limit (10 MB)
+/// - Binary detection via NUL bytes
+/// - Encoding auto-detection (UTF-8, UTF-16 LE/BE with BOM)
+/// - Line-numbered output
+/// - Offset/limit windowing
 pub fn read_file(
     path: &str,
     offset: Option<usize>,
@@ -179,8 +295,36 @@ pub fn read_file(
 ) -> io::Result<ReadFileOutput> {
     let absolute_path = normalize_path(path)?;
 
-    // Check file size before reading
+    // Absolute size guard — refuse anything over 1 GB
     let metadata = fs::metadata(&absolute_path)?;
+    if metadata.len() > ABSOLUTE_MAX_FILE_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file is too large ({} bytes, max {} bytes)",
+                metadata.len(),
+                ABSOLUTE_MAX_FILE_SIZE
+            ),
+        ));
+    }
+
+    // Directory fallback: return ls-style listing
+    if metadata.is_dir() {
+        let listing = list_directory(&absolute_path)?;
+        let num_lines = listing.lines().count();
+        return Ok(ReadFileOutput {
+            kind: String::from("directory"),
+            file: TextFilePayload {
+                file_path: absolute_path.to_string_lossy().into_owned(),
+                content: listing,
+                num_lines,
+                start_line: 1,
+                total_lines: num_lines,
+            },
+        });
+    }
+
+    // Check file size against read limit
     if metadata.len() > MAX_READ_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -200,13 +344,24 @@ pub fn read_file(
         ));
     }
 
-    let content = fs::read_to_string(&absolute_path)?;
+    // Read with encoding detection
+    let content = read_file_with_encoding_detection(&absolute_path)?;
     let lines: Vec<&str> = content.lines().collect();
     let start_index = offset.unwrap_or(0).min(lines.len());
     let end_index = limit.map_or(lines.len(), |limit| {
         start_index.saturating_add(limit).min(lines.len())
     });
-    let selected = lines[start_index..end_index].join("\n");
+
+    // Format with line numbers
+    let selected = lines[start_index..end_index]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let line_num = start_index + i + 1;
+            format!("{line_num}\t{line}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
 
     Ok(ReadFileOutput {
         kind: String::from("text"),
@@ -250,47 +405,6 @@ pub fn write_file(path: &str, content: &str) -> io::Result<WriteFileOutput> {
         content: content.to_owned(),
         structured_patch: make_patch(original_file.as_deref().unwrap_or(""), content),
         original_file,
-        git_diff: None,
-    })
-}
-
-/// Performs an in-file string replacement and returns patch metadata.
-pub fn edit_file(
-    path: &str,
-    old_string: &str,
-    new_string: &str,
-    replace_all: bool,
-) -> io::Result<EditFileOutput> {
-    let absolute_path = normalize_path(path)?;
-    let original_file = fs::read_to_string(&absolute_path)?;
-    if old_string == new_string {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "old_string and new_string must differ",
-        ));
-    }
-    if !original_file.contains(old_string) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "old_string not found in file",
-        ));
-    }
-
-    let updated = if replace_all {
-        original_file.replace(old_string, new_string)
-    } else {
-        original_file.replacen(old_string, new_string, 1)
-    };
-    fs::write(&absolute_path, &updated)?;
-
-    Ok(EditFileOutput {
-        file_path: absolute_path.to_string_lossy().into_owned(),
-        old_string: old_string.to_owned(),
-        new_string: new_string.to_owned(),
-        original_file: original_file.clone(),
-        structured_patch: make_patch(&original_file, &updated),
-        user_modified: false,
-        replace_all,
         git_diff: None,
     })
 }
@@ -515,7 +629,7 @@ fn apply_limit<T>(
     )
 }
 
-fn make_patch(original: &str, updated: &str) -> Vec<StructuredPatchHunk> {
+pub(crate) fn make_patch(original: &str, updated: &str) -> Vec<StructuredPatchHunk> {
     let mut lines = Vec::new();
     for line in original.lines() {
         lines.push(format!("-{line}"));
@@ -604,13 +718,13 @@ pub fn edit_file_in_workspace(
     new_string: &str,
     replace_all: bool,
     workspace_root: &Path,
-) -> io::Result<EditFileOutput> {
+) -> Result<EditFileOutput, crate::file_edit::EditError> {
     let absolute_path = normalize_path(path)?;
     let canonical_root = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
     validate_workspace_boundary(&absolute_path, &canonical_root)?;
-    edit_file(path, old_string, new_string, replace_all)
+    crate::file_edit::perform_edit(path, old_string, new_string, replace_all, MAX_READ_SIZE)
 }
 
 /// Check whether a path is a symlink that resolves outside the workspace.
@@ -654,8 +768,9 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        edit_file, expand_braces, glob_search, grep_search, is_symlink_escape, read_file,
-        read_file_in_workspace, write_file, GrepSearchInput, MAX_WRITE_SIZE,
+        expand_braces, glob_search, grep_search, is_symlink_escape, read_file,
+        read_file_in_workspace, write_file, GrepSearchInput, ABSOLUTE_MAX_FILE_SIZE,
+        MAX_READ_SIZE, MAX_WRITE_SIZE,
     };
 
     fn temp_path(name: &str) -> std::path::PathBuf {
@@ -675,15 +790,60 @@ mod tests {
 
         let read_output = read_file(path.to_string_lossy().as_ref(), Some(1), Some(1))
             .expect("read should succeed");
-        assert_eq!(read_output.file.content, "two");
+        assert_eq!(read_output.file.content, "2\ttwo");
+        assert_eq!(read_output.file.start_line, 2);
+        assert_eq!(read_output.file.num_lines, 1);
+        assert_eq!(read_output.file.total_lines, 3);
+    }
+
+    #[test]
+    fn reads_directory_as_listing() {
+        let dir = temp_path("read-dir");
+        std::fs::create_dir_all(&dir).expect("directory should be created");
+        std::fs::write(dir.join("a.txt"), "alpha").expect("file should write");
+        std::fs::write(dir.join("b.txt"), "beta").expect("file should write");
+
+        let output = read_file(dir.to_string_lossy().as_ref(), None, None)
+            .expect("directory read should succeed");
+        assert_eq!(output.kind, "directory");
+        assert!(output.file.content.contains("Directory listing for"));
+        assert!(output.file.content.contains("a.txt"));
+        assert!(output.file.content.contains("b.txt"));
+    }
+
+    #[test]
+    fn read_file_includes_line_numbers() {
+        let path = temp_path("line-nums.txt");
+        write_file(path.to_string_lossy().as_ref(), "alpha\nbeta\ngamma")
+            .expect("write should succeed");
+
+        let output = read_file(path.to_string_lossy().as_ref(), None, None)
+            .expect("read should succeed");
+        let lines: Vec<&str> = output.file.content.lines().collect();
+        assert_eq!(lines[0], "1\talpha");
+        assert_eq!(lines[2], "3\tgamma");
+    }
+
+    #[test]
+    fn rejects_files_over_one_gigabyte() {
+        let path = temp_path("huge-file.bin");
+        // Create a sparse file > 1 GB without actually allocating space
+        let file = std::fs::File::create(&path).expect("file should be created");
+        file.set_len(ABSOLUTE_MAX_FILE_SIZE + 1).expect("set_len should succeed");
+
+        let result = read_file(path.to_string_lossy().as_ref(), None, None);
+        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("too large"));
     }
 
     #[test]
     fn edits_file_contents() {
+        use crate::file_edit::perform_edit;
         let path = temp_path("edit.txt");
         write_file(path.to_string_lossy().as_ref(), "alpha beta alpha")
             .expect("initial write should succeed");
-        let output = edit_file(path.to_string_lossy().as_ref(), "alpha", "omega", true)
+        let output = perform_edit(path.to_string_lossy().as_ref(), "alpha", "omega", true, MAX_READ_SIZE)
             .expect("edit should succeed");
         assert!(output.replace_all);
     }

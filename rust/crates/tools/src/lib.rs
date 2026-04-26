@@ -2077,8 +2077,9 @@ fn run_edit_file(input: EditFileInput) -> Result<String, String> {
             &input.old_string,
             &input.new_string,
             input.replace_all.unwrap_or(false),
+            10 * 1024 * 1024, // max_file_size: 10MB
         )
-        .map_err(io_to_string)?,
+        .map_err(|e| e.to_string())?,
     )
 }
 
@@ -8762,7 +8763,7 @@ mod tests {
         let read_full = execute_tool("read_file", &json!({ "path": "nested/demo.txt" }))
             .expect("read full should succeed");
         let read_full_output: serde_json::Value = serde_json::from_str(&read_full).expect("json");
-        assert_eq!(read_full_output["file"]["content"], "alpha\nbeta\ngamma");
+        assert_eq!(read_full_output["file"]["content"], "1\talpha\n2\tbeta\n3\tgamma");
         assert_eq!(read_full_output["file"]["startLine"], 1);
 
         let read_slice = execute_tool(
@@ -8771,7 +8772,7 @@ mod tests {
         )
         .expect("read slice should succeed");
         let read_slice_output: serde_json::Value = serde_json::from_str(&read_slice).expect("json");
-        assert_eq!(read_slice_output["file"]["content"], "beta");
+        assert_eq!(read_slice_output["file"]["content"], "2\tbeta");
         assert_eq!(read_slice_output["file"]["startLine"], 2);
 
         let read_past_end = execute_tool(

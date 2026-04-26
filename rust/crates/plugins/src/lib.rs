@@ -1,4 +1,5 @@
 mod hooks;
+pub mod node_bridge;
 #[cfg(test)]
 pub mod test_isolation;
 

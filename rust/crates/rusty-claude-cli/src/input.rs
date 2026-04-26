@@ -13,6 +13,9 @@ use rustyline::{
     Cmd, CompletionType, Config, Context, EditMode, Editor, Helper, KeyCode, KeyEvent, Modifiers,
 };
 
+/// Max number of completions to show in the popup above the input.
+const MAX_HINT_LINES: usize = 10;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadOutcome {
     Submit(String),
@@ -50,6 +53,18 @@ impl SlashCommandHelper {
     fn set_completions(&mut self, completions: Vec<String>) {
         self.completions = normalize_completions(completions);
     }
+
+    /// Get matching completions for the current line prefix.
+    fn matching(&self, prefix: &str) -> Vec<&String> {
+        let lowered = prefix.to_lowercase();
+        let mut matches: Vec<&String> = self
+            .completions
+            .iter()
+            .filter(|c| c.to_lowercase().starts_with(&lowered))
+            .collect();
+        matches.sort_by_key(|c| c.len());
+        matches
+    }
 }
 
 impl Completer for SlashCommandHelper {
@@ -81,11 +96,50 @@ impl Completer for SlashCommandHelper {
 
 impl Hinter for SlashCommandHelper {
     type Hint = String;
+
+    fn hint(&self, line: &str, _pos: usize, _ctx: &Context<'_>) -> Option<String> {
+        if !line.starts_with('/') || line.len() < 2 {
+            return None;
+        }
+        let prefix = line.to_lowercase();
+        self.completions
+            .iter()
+            .find(|c| c.to_lowercase().starts_with(&prefix))
+            .map(|c| c[line.len()..].to_string())
+    }
 }
 
 impl Highlighter for SlashCommandHelper {
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
         self.set_current_line(line);
+
+        // Highlight slash commands in green/bright
+        if line.starts_with('/') {
+            let trimmed = line.trim_end();
+            let matched = self.matching(trimmed);
+            if !matched.is_empty() {
+                // Bold the matched prefix portion
+                let mut styled = String::new();
+                let prefix = trimmed;
+                for cmd in &matched {
+                    if cmd.starts_with(prefix) {
+                        let rest = &cmd[prefix.len()..];
+                        styled.push_str(&format!(
+                            "\x1b[1;32m{}\x1b[0;2m{}\x1b[0m  ",
+                            prefix, rest
+                        ));
+                    }
+                }
+                // Show matches inline as dimmed text
+                if styled.len() < 200 {
+                    styled.insert_str(0, "\r\x1b[2m");
+                    styled.push_str("\x1b[0m\n");
+                    let _ = io::stdout().write_all(styled.as_bytes());
+                    let _ = io::stdout().flush();
+                }
+            }
+        }
+
         Cow::Borrowed(line)
     }
 
@@ -127,7 +181,6 @@ impl LineEditor {
         if entry.trim().is_empty() {
             return;
         }
-
         let _ = self.editor.add_history_entry(entry);
     }
 
@@ -146,6 +199,9 @@ impl LineEditor {
             helper.reset_current_line();
         }
 
+        // Show dynamic popup hint if the previous line was a slash command
+        self.print_slash_hint();
+
         match self.editor.readline(&self.prompt) {
             Ok(line) => Ok(ReadOutcome::Submit(line)),
             Err(ReadlineError::Interrupted) => {
@@ -163,6 +219,61 @@ impl LineEditor {
             }
             Err(error) => Err(io::Error::other(error)),
         }
+    }
+
+    /// Print matching slash commands above the prompt line.
+    /// Uses the previous line from the highlighter, so it updates each time
+    /// readline is called.
+    fn print_slash_hint(&self) {
+        let line = self.current_line();
+        if !line.starts_with('/') || line.len() < 1 {
+            return;
+        }
+
+        let matches = if let Some(helper) = self.editor.helper() {
+            helper.matching(&line)
+        } else {
+            return;
+        };
+
+        if matches.is_empty() || line == "/" {
+            // Show all commands as overview when just "/"
+            if let Some(helper) = self.editor.helper() {
+                let all: Vec<&String> = helper.completions.iter().take(MAX_HINT_LINES).collect();
+                if !all.is_empty() {
+                    self.emit_popup(&all, helper.completions.len());
+                }
+            }
+            return;
+        }
+
+        if !matches.is_empty() {
+            let total = matches.len();
+            let shown: Vec<&String> = matches.into_iter().take(MAX_HINT_LINES).collect();
+            self.emit_popup(&shown, total);
+        }
+    }
+
+    fn emit_popup(&self, items: &[&String], total: usize) {
+        let mut stdout = io::stdout();
+        let _ = write!(stdout, "\r"); // Carriage return to start of line
+
+        for cmd in items {
+            let _ = write!(stdout, "\x1b[2m  {}\x1b[0m\n", cmd);
+        }
+
+        if total > items.len() {
+            let _ = write!(
+                stdout,
+                "\x1b[2m  ... and {} more (type to filter or press Tab)\x1b[0m\n",
+                total - items.len()
+            );
+        }
+
+        // Move cursor back up so readline prompt renders after the popup
+        let line_count = items.len() + if total > items.len() { 1 } else { 0 };
+        let _ = write!(stdout, "\x1b[{line_count}A");
+        let _ = stdout.flush();
     }
 
     fn current_line(&self) -> String {

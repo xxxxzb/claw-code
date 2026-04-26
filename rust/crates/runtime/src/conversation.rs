@@ -12,11 +12,15 @@ use crate::hooks::{HookAbortSignal, HookProgressReporter, HookRunResult, HookRun
 use crate::permissions::{
     PermissionContext, PermissionOutcome, PermissionPolicy, PermissionPrompter,
 };
+use crate::security::{scan_for_secrets, detect_command_injection};
 use crate::session::{ContentBlock, ConversationMessage, Session};
 use crate::usage::{TokenUsage, UsageTracker};
 
 const DEFAULT_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD: u32 = 100_000;
 const AUTO_COMPACTION_THRESHOLD_ENV_VAR: &str = "CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS";
+
+/// Maximum number of tool-execution iterations per turn to prevent infinite loops.
+pub const DEFAULT_MAX_ITERATIONS: usize = 100;
 
 /// Fully assembled request payload sent to the upstream model client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,7 +182,7 @@ where
             tool_executor,
             permission_policy,
             system_prompt,
-            max_iterations: usize::MAX,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
             usage_tracker,
             hook_runner: HookRunner::from_feature_config(feature_config),
             auto_compaction_input_tokens_threshold: auto_compaction_threshold_from_env(),
@@ -237,6 +241,28 @@ where
                 None,
             )
         }
+    }
+
+    /// Call the API with exponential backoff retry on transient failures.
+    fn stream_with_retry(
+        &mut self,
+        request: ApiRequest,
+        max_retries: u32,
+    ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        let mut last_error = None;
+        for attempt in 0..=max_retries {
+            match self.api_client.stream(request.clone()) {
+                Ok(events) => return Ok(events),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < max_retries {
+                        let wait_ms = 500u64 * 2u64.pow(attempt);
+                        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| RuntimeError::new("API stream failed after retries")))
     }
 
     fn run_post_tool_use_hook(
@@ -353,7 +379,7 @@ where
                 system_prompt: self.system_prompt.clone(),
                 messages: self.session.messages.clone(),
             };
-            let events = match self.api_client.stream(request) {
+            let events = match self.stream_with_retry(request, 3) {
                 Ok(events) => events,
                 Err(error) => {
                     self.record_turn_failed(iterations, &error);
@@ -453,6 +479,26 @@ where
                                 Err(error) => (error.to_string(), true),
                             };
                         output = merge_hook_feedback(pre_hook_result.messages(), output, false);
+
+                        // Security scanning on tool output
+                        if !is_error {
+                            if let Some(warning) = crate::security::format_secret_warnings(
+                                &crate::security::scan_for_secrets(&output),
+                            ) {
+                                output.push_str("\n\n[SECURITY] ");
+                                output.push_str(&warning);
+                            }
+                        }
+
+                        // Command injection detection for bash tools
+                        if tool_name == "bash" && !is_error {
+                            if let Some(warning) = crate::security::format_injection_warnings(
+                                &crate::security::detect_command_injection(&effective_input),
+                            ) {
+                                output.push_str("\n\n[SECURITY] ");
+                                output.push_str(&warning);
+                            }
+                        }
 
                         let post_hook_result = if is_error {
                             self.run_post_tool_use_failure_hook(
