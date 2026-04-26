@@ -3587,6 +3587,17 @@ fn run_repl(
 
     let mut terminal = ratatui::init();
 
+    // SIGINT -> abort current turn (double Ctrl+C still kills process)
+    let abort_signal = Arc::new(runtime::HookAbortSignal::new());
+    let ctrlc_abort = abort_signal.clone();
+    tokio::spawn(async move {
+        loop {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                ctrlc_abort.abort();
+            }
+        }
+    });
+
     loop {
         // Run TUI until user presses Enter
         match tui::run_tui_turn(&mut terminal, &mut app) {
@@ -3602,7 +3613,7 @@ fn run_repl(
                         app.thinking = true;
                         terminal.draw(|f| tui::render(f, &app))?;
 
-                        match cli.run_turn_tui(&trimmed) {
+                        match cli.run_turn_tui(&trimmed, &*abort_signal) {
                             Ok(text) => {
                                 app.thinking = false;
                                 if !text.is_empty() {
@@ -4289,10 +4300,13 @@ impl LiveCli {
 
     /// Run a conversation turn without writing to stdout — for TUI mode.
     /// Returns the assistant's response text.
-    fn run_turn_tui(&mut self, input: &str) -> Result<String, Box<dyn std::error::Error>> {
-        let abort_signal = runtime::HookAbortSignal::new();
-        setup_sigint_abort(abort_signal.clone());
+    fn run_turn_tui(
+        &mut self,
+        input: &str,
+        abort_signal: &runtime::HookAbortSignal,
+    ) -> Result<String, Box<dyn std::error::Error>> {
         let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(false)?;
+        let mut runtime = runtime.with_hook_abort_signal(abort_signal.clone());
         let mut permission_prompter = TuiPermissionPrompter;
         let result = runtime.run_turn(input, Some(&mut permission_prompter));
         hook_abort_monitor.stop();
@@ -7422,28 +7436,6 @@ impl runtime::HookProgressReporter for CliHookProgressReporter {
 }
 
 /// Permission prompter that suspends TUI raw mode before showing the dialog.
-/// Set up a one-shot SIGINT handler that fires the abort signal on Ctrl+C.
-fn setup_sigint_abort(abort: runtime::HookAbortSignal) {
-    std::thread::spawn(move || {
-        let mut last_sigint = std::time::Instant::now();
-        // Use a simple blocking approach: poll ctrl_c
-        loop {
-            if let Ok(true) = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .map(|rt| rt.block_on(tokio::signal::ctrl_c()).is_ok())
-            {
-                // Double Ctrl+C within 500ms = force exit
-                if last_sigint.elapsed() < std::time::Duration::from_millis(500) {
-                    std::process::exit(1);
-                }
-                last_sigint = std::time::Instant::now();
-                abort.abort();
-            }
-        }
-    });
-}
-
 struct TuiPermissionPrompter;
 
 impl runtime::PermissionPrompter for TuiPermissionPrompter {
