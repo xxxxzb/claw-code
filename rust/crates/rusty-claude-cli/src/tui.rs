@@ -236,11 +236,11 @@ pub fn render(f: &mut Frame, app: &TuiApp) {
         }
     }
 
-    // Input
-    let cp = app.cursor.min(app.input.len());
-    let before = &app.input[..cp];
-    let at = if cp < app.input.len() { app.input.chars().nth(cp).unwrap_or(' ') } else { ' ' };
-    let after = if cp < app.input.len() { &app.input[cp+1..] } else { "" };
+    // Input — char-position cursor for CJK safety
+    let cp = app.cursor.min(app.input.chars().count());
+    let before: String = app.input.chars().take(cp).collect();
+    let at: char = app.input.chars().nth(cp).unwrap_or(' ');
+    let after: String = app.input.chars().skip(cp + 1).collect();
     let hint = if app.input.starts_with('/') { app.completions.iter().find(|c|c.to_lowercase().starts_with(&app.input.to_lowercase())&&c.len()>app.input.len()).map(|c|c[app.input.len()..].to_string()) } else { None };
     let mut il = vec![Line::from(vec![Span::styled("> ",Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),Span::styled(before,Style::default().fg(Color::White)),Span::styled(at.to_string(),Style::default().fg(Color::Black).bg(Color::White)),Span::styled(after,Style::default().fg(Color::White))])];
     if let Some(h)=hint { il.push(Line::from(Span::styled(format!("  {h}"),Style::default().fg(Color::Gray)))); }
