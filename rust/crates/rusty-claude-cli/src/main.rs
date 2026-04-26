@@ -9,6 +9,7 @@
 mod init;
 mod input;
 mod render;
+mod tui;
 
 use std::collections::BTreeSet;
 use std::env;
@@ -20,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -449,14 +451,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             base_commit,
             reasoning_effort,
             allow_broad_cwd,
-        } => run_repl(
-            model,
-            allowed_tools,
-            permission_mode,
-            base_commit,
-            reasoning_effort,
-            allow_broad_cwd,
-        )?,
+        } => {
+            if env::var("CLAW_TUI").map_or(false, |v| v == "1" || v == "true") {
+                run_repl_tui(
+                    model,
+                    allowed_tools,
+                    permission_mode,
+                    base_commit,
+                    reasoning_effort,
+                    allow_broad_cwd,
+                )?
+            } else {
+                run_repl(
+                    model,
+                    allowed_tools,
+                    permission_mode,
+                    base_commit,
+                    reasoning_effort,
+                    allow_broad_cwd,
+                )?;
+            }
+        },
         CliAction::HelpTopic(topic) => print_help_topic(topic),
         CliAction::Help { output_format } => print_help(output_format)?,
     }
@@ -3623,6 +3638,71 @@ fn run_repl(
         }
     }
 
+    Ok(())
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn run_repl_tui(
+    model: String,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    base_commit: Option<String>,
+    reasoning_effort: Option<String>,
+    allow_broad_cwd: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    enforce_broad_cwd_policy(allow_broad_cwd, CliOutputFormat::Text)?;
+    run_stale_base_preflight(base_commit.as_deref());
+    let resolved_model = resolve_repl_model(model);
+    let mut cli = LiveCli::new(resolved_model, true, allowed_tools, permission_mode)?;
+    cli.set_reasoning_effort(reasoning_effort);
+
+    let theme = *TerminalRenderer::new().color_theme();
+    let completions = cli.repl_completion_candidates().unwrap_or_default();
+
+    let mut app = tui::TuiApp::new(completions.clone(), theme);
+    app.status_model = cli.model.clone();
+    app.status_mode = permission_mode.as_str().to_string();
+
+    let (action_tx, action_rx) = mpsc::channel::<tui::TuiAction>();
+    let (msg_tx, msg_rx) = mpsc::channel::<tui::TuiMessage>();
+
+    // Spawn a thread purely for spinning timer updates
+    let spinner_tx = msg_tx.clone();
+    let spinner_running = Arc::new(AtomicBool::new(true));
+    let spinner_flag = spinner_running.clone();
+    std::thread::spawn(move || {
+        while spinner_flag.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = spinner_tx.send(tui::TuiMessage::Thinking);
+        }
+    });
+
+    let result = tui::run_tui(&mut app, action_tx, msg_rx);
+
+    spinner_running.store(false, Ordering::Relaxed);
+    ratatui::restore();
+
+    // Process remaining actions (run synchronously on main thread)
+    for action in action_rx.try_iter() {
+        match action {
+            tui::TuiAction::Submit(input) => {
+                let trimmed = input.trim().to_string();
+                if trimmed.is_empty() || matches!(trimmed.as_str(), "/exit" | "/quit") {
+                    continue;
+                }
+                match SlashCommand::parse(&trimmed) {
+                    Ok(Some(cmd)) => { let _ = cli.handle_repl_command(cmd); }
+                    Ok(None) => { let _ = cli.run_turn(&trimmed); }
+                    Err(_) => {}
+                }
+            }
+            tui::TuiAction::Exit => break,
+            _ => {}
+        }
+    }
+
+    let _ = cli.persist_session();
+    result?;
     Ok(())
 }
 
