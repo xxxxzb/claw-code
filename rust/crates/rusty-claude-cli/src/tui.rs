@@ -190,7 +190,7 @@ pub fn render(f: &mut Frame, app: &TuiApp) {
     let area = f.area();
     let popup_h = match &app.popup { Popup::SlashCommands{matches,..}=>(matches.len()+1).min(POPUP_MAX_LINES) as u16+2, Popup::Permission{..}=>8, Popup::None=>0 };
     let chunks = Layout::default().direction(Direction::Vertical).constraints([
-        Constraint::Min(3), Constraint::Length(popup_h), Constraint::Length(3), Constraint::Length(1)
+        Constraint::Min(3), Constraint::Length(popup_h), Constraint::Length(3), Constraint::Length(2)
     ]).split(area);
 
     // Messages

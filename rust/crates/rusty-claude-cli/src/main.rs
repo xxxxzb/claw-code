@@ -4290,7 +4290,7 @@ impl LiveCli {
     /// Returns the assistant's response text.
     fn run_turn_tui(&mut self, input: &str) -> Result<String, Box<dyn std::error::Error>> {
         let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(false)?;
-        let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
+        let mut permission_prompter = TuiPermissionPrompter;
         let result = runtime.run_turn(input, Some(&mut permission_prompter));
         hook_abort_monitor.stop();
         match result {
@@ -7407,6 +7407,34 @@ impl runtime::HookProgressReporter for CliHookProgressReporter {
                 "[hook cancelled {event_name}] {tool_name}: {command}",
                 event_name = event.as_str()
             ),
+        }
+    }
+}
+
+/// Permission prompter that suspends TUI raw mode before showing the dialog.
+struct TuiPermissionPrompter;
+
+impl runtime::PermissionPrompter for TuiPermissionPrompter {
+    fn decide(
+        &mut self,
+        request: &runtime::PermissionRequest,
+    ) -> runtime::PermissionPromptDecision {
+        // Suspend TUI raw mode so the dialog works with normal terminal I/O
+        ratatui::restore();
+        let result = tui::show_permission_dialog(
+            &request.tool_name,
+            &request.input,
+            request.reason.as_deref(),
+        );
+        // Re-enter TUI raw mode
+        let _ = ratatui::try_init();
+        match result {
+            Ok(tui::PermissionChoice::Allow) | Ok(tui::PermissionChoice::AllowAlways) => {
+                runtime::PermissionPromptDecision::Allow
+            }
+            Ok(tui::PermissionChoice::Deny) | Err(_) => runtime::PermissionPromptDecision::Deny {
+                reason: format!("tool '{}' denied by user", request.tool_name),
+            },
         }
     }
 }
