@@ -180,6 +180,72 @@ impl TuiApp {
     }
 }
 
+// ─── Permission Dialog (used by TUI and non-TUI paths) ────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionChoice {
+    Allow,
+    AllowAlways,
+    Deny,
+}
+
+/// Show a terminal dialog asking the user to confirm a tool execution.
+/// Used by the CliPermissionPrompter — works independently from the TUI.
+pub fn show_permission_dialog(
+    tool_name: &str,
+    tool_input: &str,
+    reason: Option<&str>,
+) -> io::Result<PermissionChoice> {
+    use std::io::Write;
+    let mut stdout = io::stdout();
+
+    let display_input = if tool_input.len() > 50 {
+        format!("{}...", &tool_input[..47])
+    } else {
+        tool_input.to_string()
+    };
+
+    let _ = writeln!(stdout, "\r\x1b[2K╭── Permission Required ───────────────────────╮");
+    let _ = writeln!(stdout, "\r\x1b[2K│ {tool_name} wants to run:");
+    let _ = writeln!(stdout, "\r\x1b[2K│   \x1b[1m{display_input}\x1b[0m");
+    if let Some(r) = reason {
+        let truncated = if r.len() > 48 { format!("{}...", &r[..45]) } else { r.to_string() };
+        let _ = writeln!(stdout, "\r\x1b[2K│ \x1b[2m  {truncated}\x1b[0m");
+    }
+    let _ = writeln!(stdout, "\r\x1b[2K│──────────────────────────────────────────────│");
+    let _ = writeln!(stdout, "\r\x1b[2K│  [A]llow  [D]eny  [W]orkspace allow  [Enter]  │");
+    let _ = writeln!(stdout, "\r\x1b[2K╰──────────────────────────────────────────────╯");
+    let _ = stdout.flush();
+
+    let choice = read_single_key()?;
+
+    // Clear dialog
+    let lines = 5 + if reason.is_some() { 1 } else { 0 };
+    for _ in 0..lines {
+        let _ = write!(stdout, "\x1b[F\x1b[2K");
+    }
+    let _ = stdout.flush();
+
+    Ok(choice)
+}
+
+fn read_single_key() -> io::Result<PermissionChoice> {
+    use std::io::Read;
+    let mut buf = [0u8; 4];
+    loop {
+        let n = std::io::stdin().read(&mut buf)?;
+        if n == 0 { return Ok(PermissionChoice::Deny); }
+        match buf[0] {
+            b'a' | b'A' | b'\r' | b'\n' => return Ok(PermissionChoice::Allow),
+            b'd' | b'D' => return Ok(PermissionChoice::Deny),
+            b'w' | b'W' => return Ok(PermissionChoice::AllowAlways),
+            _ => {}
+        }
+    }
+}
+
+// ─── TUI Event Loop ──────────────────────────────────────────────────
+
 /// Run the TUI event loop. Returns when the user exits or submits input.
 pub fn run_tui(
     app: &mut TuiApp,
@@ -203,10 +269,23 @@ fn tui_loop(
     loop {
         // Process incoming messages
         while let Ok(msg) = message_rx.try_recv() {
-            app.push_message(msg);
+            match &msg {
+                TuiMessage::Thinking => {
+                    // Thinking is a state toggle, not a message line
+                    app.thinking = true;
+                }
+                TuiMessage::Done => {
+                    app.thinking = false;
+                    app.push_message(msg);
+                }
+                _ => {
+                    app.thinking = false;
+                    app.push_message(msg);
+                }
+            }
         }
 
-        // Update spinner
+        // Advance spinner frame while thinking
         if app.thinking && app.last_spin.elapsed() >= Duration::from_millis(80) {
             app.spinner_idx = (app.spinner_idx + 1) % SPINNER_FRAMES.len();
             app.last_spin = Instant::now();
@@ -375,7 +454,16 @@ fn render_messages(f: &mut Frame, area: Rect, app: &TuiApp, theme: &ColorTheme) 
 
     let mut lines: Vec<Line> = Vec::new();
     let skip = app.scroll_offset;
-    let show = app.messages.len().saturating_sub(skip);
+    let _show = app.messages.len().saturating_sub(skip);
+
+    // Live spinner line — shown at the top when thinking
+    if app.thinking {
+        let spinner = SPINNER_FRAMES[app.spinner_idx % SPINNER_FRAMES.len()];
+        lines.push(Line::from(Span::styled(
+            format!("  {spinner} 🦀 Thinking..."),
+            Style::default().fg(to_ratatui(theme.spinner_active)),
+        )));
+    }
 
     for msg in app.messages.iter().rev().skip(skip).take(area.height as usize).rev() {
         match msg {
@@ -417,13 +505,7 @@ fn render_messages(f: &mut Frame, area: Rect, app: &TuiApp, theme: &ColorTheme) 
             TuiMessage::Error(text) => {
                 lines.push(Line::from(Span::styled(text.clone(), Style::default().fg(Color::Red))));
             }
-            TuiMessage::Thinking => {
-                let spinner = SPINNER_FRAMES[app.spinner_idx % SPINNER_FRAMES.len()];
-                lines.push(Line::from(Span::styled(
-                    format!("  {spinner} 🦀 Thinking..."),
-                    Style::default().fg(to_ratatui(theme.spinner_active)),
-                )));
-            }
+            TuiMessage::Thinking => {} // No-op: handled as live state above
             TuiMessage::Done => {
                 lines.push(Line::from(Span::styled(
                     "  ✔ ✨ Done",

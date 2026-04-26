@@ -7,7 +7,6 @@
     clippy::unused_self
 )]
 mod init;
-mod input;
 mod render;
 mod tui;
 
@@ -451,27 +450,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             base_commit,
             reasoning_effort,
             allow_broad_cwd,
-        } => {
-            if env::var("CLAW_TUI").map_or(false, |v| v == "1" || v == "true") {
-                run_repl_tui(
-                    model,
-                    allowed_tools,
-                    permission_mode,
-                    base_commit,
-                    reasoning_effort,
-                    allow_broad_cwd,
-                )?
-            } else {
-                run_repl(
-                    model,
-                    allowed_tools,
-                    permission_mode,
-                    base_commit,
-                    reasoning_effort,
-                    allow_broad_cwd,
-                )?;
-            }
-        },
+        } => run_repl(
+            model,
+            allowed_tools,
+            permission_mode,
+            base_commit,
+            reasoning_effort,
+            allow_broad_cwd,
+        )?,
         CliAction::HelpTopic(topic) => print_help_topic(topic),
         CliAction::Help { output_format } => print_help(output_format)?,
     }
@@ -3586,75 +3572,11 @@ fn run_repl(
     let resolved_model = resolve_repl_model(model);
     let mut cli = LiveCli::new(resolved_model, true, allowed_tools, permission_mode)?;
     cli.set_reasoning_effort(reasoning_effort);
-    let mut editor =
-        input::LineEditor::new("> ", cli.repl_completion_candidates().unwrap_or_default());
-    println!("{}", cli.startup_banner());
-    println!("{}", format_connected_line(&cli.model));
 
-    loop {
-        editor.set_completions(cli.repl_completion_candidates().unwrap_or_default());
-        match editor.read_line()? {
-            input::ReadOutcome::Submit(input) => {
-                let trimmed = input.trim().to_string();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if matches!(trimmed.as_str(), "/exit" | "/quit") {
-                    cli.persist_session()?;
-                    break;
-                }
-                match SlashCommand::parse(&trimmed) {
-                    Ok(Some(command)) => {
-                        if cli.handle_repl_command(command)? {
-                            cli.persist_session()?;
-                        }
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        eprintln!("{error}");
-                        continue;
-                    }
-                }
-                // Bare-word skill dispatch: if the first token of the input
-                // matches a known skill name, invoke it as `/skills <input>`
-                // rather than forwarding raw text to the LLM (ROADMAP #36).
-                let cwd = std::env::current_dir().unwrap_or_default();
-                if let Some(prompt) = try_resolve_bare_skill_prompt(&cwd, &trimmed) {
-                    editor.push_history(input);
-                    cli.record_prompt_history(&trimmed);
-                    cli.run_turn(&prompt)?;
-                    continue;
-                }
-                editor.push_history(input);
-                cli.record_prompt_history(&trimmed);
-                cli.run_turn(&trimmed)?;
-            }
-            input::ReadOutcome::Cancel => {}
-            input::ReadOutcome::Exit => {
-                cli.persist_session()?;
-                break;
-            }
-        }
+    // Non-TTY fallback (piped stdin)
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return run_repl_line_mode(&mut cli);
     }
-
-    Ok(())
-}
-
-#[allow(clippy::needless_pass_by_value)]
-fn run_repl_tui(
-    model: String,
-    allowed_tools: Option<AllowedToolSet>,
-    permission_mode: PermissionMode,
-    base_commit: Option<String>,
-    reasoning_effort: Option<String>,
-    allow_broad_cwd: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    enforce_broad_cwd_policy(allow_broad_cwd, CliOutputFormat::Text)?;
-    run_stale_base_preflight(base_commit.as_deref());
-    let resolved_model = resolve_repl_model(model);
-    let mut cli = LiveCli::new(resolved_model, true, allowed_tools, permission_mode)?;
-    cli.set_reasoning_effort(reasoning_effort);
 
     let theme = *TerminalRenderer::new().color_theme();
     let completions = cli.repl_completion_candidates().unwrap_or_default();
@@ -3703,6 +3625,37 @@ fn run_repl_tui(
 
     let _ = cli.persist_session();
     result?;
+    Ok(())
+}
+
+/// Fallback for piped/non-TTY mode — reads stdin line by line.
+fn run_repl_line_mode(cli: &mut LiveCli) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut stdout = io::stdout();
+    let mut reader = BufReader::new(io::stdin());
+    let mut line = String::new();
+
+    write!(stdout, "> ")?;
+    stdout.flush()?;
+
+    while reader.read_line(&mut line)? > 0 {
+        let trimmed = line.trim().to_string();
+        line.clear();
+
+        if trimmed.is_empty() { continue; }
+        if matches!(trimmed.as_str(), "/exit" | "/quit") { break; }
+
+        match SlashCommand::parse(&trimmed) {
+            Ok(Some(cmd)) => { cli.handle_repl_command(cmd)?; }
+            Ok(None) => { cli.run_turn(&trimmed)?; }
+            Err(e) => eprintln!("{e}"),
+        }
+
+        write!(stdout, "> ")?;
+        stdout.flush()?;
+    }
+
+    cli.persist_session()?;
     Ok(())
 }
 
@@ -7456,15 +7409,15 @@ impl runtime::PermissionPrompter for CliPermissionPrompter {
         &mut self,
         request: &runtime::PermissionRequest,
     ) -> runtime::PermissionPromptDecision {
-        match input::show_permission_dialog(
+        match tui::show_permission_dialog(
             &request.tool_name,
             &request.input,
             request.reason.as_deref(),
         ) {
-            Ok(input::PermissionChoice::Allow) | Ok(input::PermissionChoice::AllowAlways) => {
+            Ok(tui::PermissionChoice::Allow) | Ok(tui::PermissionChoice::AllowAlways) => {
                 runtime::PermissionPromptDecision::Allow
             }
-            Ok(input::PermissionChoice::Deny) | Err(_) => {
+            Ok(tui::PermissionChoice::Deny) | Err(_) => {
                 runtime::PermissionPromptDecision::Deny {
                     reason: format!("tool '{}' denied by user", request.tool_name),
                 }
