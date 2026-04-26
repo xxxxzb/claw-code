@@ -3602,9 +3602,10 @@ fn run_repl(
                         app.thinking = true;
                         terminal.draw(|f| tui::render(f, &app))?;
 
-                        match cli.run_turn(&trimmed) {
-                            Ok(()) => {
+                        match cli.run_turn_tui(&trimmed) {
+                            Ok(text) => {
                                 app.thinking = false;
+                                app.push_message(tui::TuiMessage::Assistant(text));
                                 app.push_message(tui::TuiMessage::Done);
                             }
                             Err(e) => {
@@ -4283,6 +4284,23 @@ impl LiveCli {
         self.runtime.shutdown_plugins()?;
         self.runtime = runtime;
         Ok(())
+    }
+
+    /// Run a conversation turn without writing to stdout — for TUI mode.
+    /// Returns the assistant's response text.
+    fn run_turn_tui(&mut self, input: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(false)?;
+        let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
+        let result = runtime.run_turn(input, Some(&mut permission_prompter));
+        hook_abort_monitor.stop();
+        match result {
+            Ok(summary) => {
+                self.replace_runtime(runtime)?;
+                self.persist_session()?;
+                Ok(final_assistant_text(&summary))
+            }
+            Err(error) => Err(Box::new(error)),
+        }
     }
 
     fn run_turn(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
