@@ -3605,8 +3605,9 @@ fn run_repl(
                         match cli.run_turn_tui(&trimmed) {
                             Ok(text) => {
                                 app.thinking = false;
-                                app.push_message(tui::TuiMessage::Assistant(text));
-                                app.push_message(tui::TuiMessage::Done);
+                                if !text.is_empty() {
+                                    app.push_message(tui::TuiMessage::Assistant(text));
+                                }
                             }
                             Err(e) => {
                                 app.thinking = false;
@@ -4289,6 +4290,8 @@ impl LiveCli {
     /// Run a conversation turn without writing to stdout — for TUI mode.
     /// Returns the assistant's response text.
     fn run_turn_tui(&mut self, input: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let abort_signal = runtime::HookAbortSignal::new();
+        setup_sigint_abort(abort_signal.clone());
         let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(false)?;
         let mut permission_prompter = TuiPermissionPrompter;
         let result = runtime.run_turn(input, Some(&mut permission_prompter));
@@ -4299,7 +4302,14 @@ impl LiveCli {
                 self.persist_session()?;
                 Ok(final_assistant_text(&summary))
             }
-            Err(error) => Err(Box::new(error)),
+            Err(error) => {
+                let msg = error.to_string();
+                if msg.contains("interrupted") || msg.contains("aborted") {
+                    Ok(String::from("[interrupted]"))
+                } else {
+                    Err(Box::new(error))
+                }
+            }
         }
     }
 
@@ -7412,6 +7422,28 @@ impl runtime::HookProgressReporter for CliHookProgressReporter {
 }
 
 /// Permission prompter that suspends TUI raw mode before showing the dialog.
+/// Set up a one-shot SIGINT handler that fires the abort signal on Ctrl+C.
+fn setup_sigint_abort(abort: runtime::HookAbortSignal) {
+    std::thread::spawn(move || {
+        let mut last_sigint = std::time::Instant::now();
+        // Use a simple blocking approach: poll ctrl_c
+        loop {
+            if let Ok(true) = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .map(|rt| rt.block_on(tokio::signal::ctrl_c()).is_ok())
+            {
+                // Double Ctrl+C within 500ms = force exit
+                if last_sigint.elapsed() < std::time::Duration::from_millis(500) {
+                    std::process::exit(1);
+                }
+                last_sigint = std::time::Instant::now();
+                abort.abort();
+            }
+        }
+    });
+}
+
 struct TuiPermissionPrompter;
 
 impl runtime::PermissionPrompter for TuiPermissionPrompter {
