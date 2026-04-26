@@ -7376,36 +7376,19 @@ impl runtime::PermissionPrompter for CliPermissionPrompter {
         &mut self,
         request: &runtime::PermissionRequest,
     ) -> runtime::PermissionPromptDecision {
-        println!();
-        println!("Permission approval required");
-        println!("  Tool             {}", request.tool_name);
-        println!("  Current mode     {}", self.current_mode.as_str());
-        println!("  Required mode    {}", request.required_mode.as_str());
-        if let Some(reason) = &request.reason {
-            println!("  Reason           {reason}");
-        }
-        println!("  Input            {}", request.input);
-        print!("Approve this tool call? [y/N]: ");
-        let _ = io::stdout().flush();
-
-        let mut response = String::new();
-        match io::stdin().read_line(&mut response) {
-            Ok(_) => {
-                let normalized = response.trim().to_ascii_lowercase();
-                if matches!(normalized.as_str(), "y" | "yes") {
-                    runtime::PermissionPromptDecision::Allow
-                } else {
-                    runtime::PermissionPromptDecision::Deny {
-                        reason: format!(
-                            "tool '{}' denied by user approval prompt",
-                            request.tool_name
-                        ),
-                    }
+        match input::show_permission_dialog(
+            &request.tool_name,
+            &request.input,
+            request.reason.as_deref(),
+        ) {
+            Ok(input::PermissionChoice::Allow) | Ok(input::PermissionChoice::AllowAlways) => {
+                runtime::PermissionPromptDecision::Allow
+            }
+            Ok(input::PermissionChoice::Deny) | Err(_) => {
+                runtime::PermissionPromptDecision::Deny {
+                    reason: format!("tool '{}' denied by user", request.tool_name),
                 }
             }
-            Err(error) => runtime::PermissionPromptDecision::Deny {
-                reason: format!("permission approval failed: {error}"),
-            },
         }
     }
 }
